@@ -109,27 +109,64 @@ router.post('/login', async (req, res) => {
 
 router.post('/signup', async (req, res) => {
   try {
-    const { email, password, phone, activeTripId } = req.body;
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const phone = String(req.body.phone || '').replace(/[\s\-]/g, '');
+    const fullname = String(req.body.fullname || req.body.name || '').trim() || email.split('@')[0];
+    const activeTripId = req.body.activeTripId ? String(req.body.activeTripId).trim() : '';
 
-    // मान लें कि आपके पास मोंगोज़ का User मॉडल है, यदि नहीं है तो हम ऑब्जेक्ट रिपॉन्स जनरेट कर रहे हैं
-    const newUserPayload = {
-      _id: "user_" + Math.random().toString(36).substr(2, 9), // डायनेमिक रैंडम आईडी
-      email: email,
-      phone: phone,
-      activeTripId: activeTripId || "trip_trip_goa_2026"
-    };
+    if (!email || !password || !phone) {
+      return res.status(400).json({ message: 'ईमेल, फोन और पासवर्ड ज़रूरी हैं।' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ message: 'पासवर्ड कम से कम 6 अक्षर का होना चाहिए।' });
+    }
+    if (!/^\+?[0-9]{10,15}$/.test(phone)) {
+      return res.status(400).json({ message: 'फ़ोन नंबर सही नहीं है।' });
+    }
 
-    // यहाँ पर JWT जनरेट कर रहे हैं ताकि साइनअप के तुरंत बाद यूजर लॉगिन स्टेट में आ जाये
-    const token = jwt.sign(newUserPayload, process.env.JWT_SECRET || 'bhaichara_secret_key', { expiresIn: '30d' });
+    // डुप्लिकेट यूज़र: ईमेल या फ़ोन पहले से मौजूद हो तो नया अकाउंट न बनाएं
+    const existing = await User.findOne({ $or: [{ email }, { phone }] }).lean();
+    if (existing) {
+      return res.status(409).json({ message: 'इस ईमेल या फ़ोन नंबर से अकाउंट पहले से मौजूद है।' });
+    }
+
+    // पासवर्ड हैश करके यूज़र को असली डेटाबेस में सेव करें (User.matchPassword इसी हैश से मिलाता है)
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(password, salt);
+
+    const user = await User.create({
+      fullname,
+      email,
+      phone,
+      password: hashedPassword,
+      activeTripId: activeTripId || null
+    });
+
+    const jwtSecret = process.env.JWT_SECRET || 'bhaichara_secret_key';
+    const token = jwt.sign({ _id: user._id, email: user.email }, jwtSecret, { expiresIn: '1d' });
+    const refreshToken = jwt.sign({ _id: user._id }, jwtSecret, { expiresIn: '7d' });
 
     console.log(`👤 New User Registered in DB: [${email}]`);
-    return res.status(201).json({ token, user: newUserPayload });
-
+    return res.status(201).json({
+      token,
+      refreshToken,
+      user: {
+        _id: user._id,
+        email: user.email,
+        phone: user.phone,
+        fullname: user.fullname,
+        activeTripId: user.activeTripId || ''
+      }
+    });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (err && err.code === 11000) {
+      return res.status(409).json({ message: 'इस ईमेल या फ़ोन नंबर से अकाउंट पहले से मौजूद है।' });
+    }
+    console.error('❌ Signup Error:', err.message);
+    res.status(500).json({ message: err.message });
   }
 });
-
 
 
 

@@ -115,4 +115,26 @@ router.get('/info-list', verifyToken, async (req, res) => {
   }
 });
 
+// 🗑️ 3. KHATA ENTRY DELETE (सिर्फ़ मालिक; वॉलेट लिंक्ड लॉग भी हटे और बैलेंस दोबारा बने)
+router.delete('/:id', verifyToken, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ status: 'error', message: 'अमान्य एंट्री आईडी।' });
+    }
+    const userId = req.user._id;
+    const entry = await KhataLedger.findOne({ _id: req.params.id, userId });
+    if (!entry) return res.status(404).json({ status: 'error', message: 'एंट्री नहीं मिली।' });
+
+    const NotificationLog = require('../models/NotificationLog');
+    const { updateWalletBalance } = require('../utils/balanceEngine');
+    await NotificationLog.deleteMany({ khataRef: entry._id, userId: String(userId) });
+    await KhataLedger.deleteOne({ _id: entry._id });
+    await updateWalletBalance(userId);
+
+    res.status(200).json({ status: 'success', message: 'एंट्री हटा दी गई है।' });
+  } catch (err) {
+    res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
 module.exports = router;

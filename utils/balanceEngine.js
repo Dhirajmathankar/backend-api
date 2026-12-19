@@ -98,7 +98,7 @@ const NotificationLog = require('../models/NotificationLog');
  * @param {string} userId - यूजर आईडी
  * @param {object} [liveTxn] - वर्तमान में आया हुआ लाइव ट्रांजैक्शन ऑब्जेक्ट (Optional)
  */
-async function updateWalletBalance(userId, liveTxn = null) {
+async function updateWalletBalanceUnlocked(userId, liveTxn = null) {
   try {
     if (!userId) return null;
 
@@ -106,8 +106,12 @@ async function updateWalletBalance(userId, liveTxn = null) {
     const objectUserId = new mongoose.Types.ObjectId(stringUserId);
     const round = (num) => Math.round((num + Number.EPSILON) * 100) / 100;
 
-    // 1. डेटाबेस से मौजूदा वॉलेट निकालें या नया बनाएँ
-    let wallet = await Wallet.findOne({ userId: objectUserId });
+    // 1. डेटाबेस से मौजूदा वॉलेट निकालें या नया बनाएँ (एक साथ दो अपडेट होने पर भी एक ही वॉलेट बने)
+    let wallet = await Wallet.findOneAndUpdate(
+      { userId: objectUserId },
+      { $setOnInsert: { userId: objectUserId, totalBalance: 0, banks: [] } },
+      { upsert: true, new: true }
+    );
     if (!wallet) {
       wallet = new Wallet({ userId: objectUserId, totalBalance: 0, banks: [] });
     }
@@ -198,5 +202,19 @@ async function updateWalletBalance(userId, liveTxn = null) {
     throw err;
   }
 }
+
+// 🔒 एक यूज़र के वॉलेट अपडेट एक-एक करके चलते हैं (read-modify-write रेस से बचाव).
+// नोट: यह एक Node प्रोसेस के भीतर काम करता है; कई इंस्टेंस हों तो MongoDB transaction/लॉक चाहिए।
+const userQueues = new Map();
+
+function updateWalletBalance(userId, liveTxn = null) {
+  const key = String(userId && userId._id ? userId._id : userId || '');
+  const prev = userQueues.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => updateWalletBalanceUnlocked(userId, liveTxn));
+  userQueues.set(key, run.catch(() => {}));
+  return run;
+}
+
+module.exports = { updateWalletBalance };
 
 module.exports = { updateWalletBalance };

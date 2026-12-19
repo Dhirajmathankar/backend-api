@@ -25,9 +25,9 @@ const NotificationLogSchema = new mongoose.Schema({
     merchantName: { type: String, default: 'Unknown' } // Swiggy, Zomato, Kirana Store आदि
   },
   
-  // खता/उधारी ट्रैकिंग के लिए टैगिंग केस
-  isTagged: { type: String, enum: ['CLEAN', 'WILL-GET', 'WILL-GIVE'], default: 'CLEAN', index: true }, 
+  // (isTagged ऊपर lowercase enum के साथ पहले से परिभाषित है — डुप्लिकेट definition से खाता सिंक टूटता था)
   taggedToMitraId: { type: mongoose.Schema.Types.ObjectId, ref: 'mitras', default: null }, // अगर किसी दोस्त पर टैग किया है
+  khataRef: { type: mongoose.Schema.Types.ObjectId, ref: 'KhataLedger', default: null, index: true }, // खाता एंट्री से लिंक
 }, { timestamps: true });
 
 module.exports = mongoose.model('NotificationLog', NotificationLogSchema);

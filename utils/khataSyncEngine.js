@@ -19,6 +19,7 @@ async function syncKhataWithWallet(khataRecord) {
       receiverName: khataRecord.khataType === 'will-get' ? khataRecord.personName : "My Account",
       type: khataRecord.khataType === 'will-get' ? 'debit' : 'credit', // पैसा देना = डेबिट, पैसा लेना = क्रेडिट
       isTagged: khataRecord.khataType, // 'will-get' या 'will-give'
+      khataRef: khataRecord._id, // खाता रो से लिंक (डिलीट/एडिट पर वॉलेट भी सही रहे)
       isGroupExpense: false
     });
 

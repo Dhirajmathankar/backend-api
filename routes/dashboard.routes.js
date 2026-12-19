@@ -124,8 +124,10 @@ router.get('/summary', verifyToken, async (req, res) => {
         todayYouWillGive += log.amount; // आपने उधार लिया (यू विल गिव)
       }
 
-      // C. कोर बैलेंस चेक (क्रेडिट/डेबिट)
-      if (log.type === 'credit') {
+      // C. खर्च/आय: उधारी (खाता) एंट्री खर्च या आय नहीं है — वह सिर्फ़ बकाया में जाती है
+      if (log.isTagged && log.isTagged !== 'clean') {
+        // उधारी एंट्री: आज के खर्च/आय में नहीं जोड़ते
+      } else if (log.type === 'credit') {
         todayCredit += log.amount;
       } else if (log.type === 'debit') {
         todayDebit += log.amount;

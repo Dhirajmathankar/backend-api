@@ -1,5 +1,6 @@
 const NotificationLog = require('../models/NotificationLog');
 const ParserService = require('../services/parser.service');
+const { updateWalletBalance } = require('../utils/balanceEngine');
 
 // 📥 नया नोटिफिकेशन / SMS रिकॉर्ड इन्सर्ट करना (CRUD - Create)
 exports.createTransaction = async (req, res) => {
@@ -22,21 +23,29 @@ exports.createTransaction = async (req, res) => {
     });
     await log.save();
 
-    // कोर पार्सर सर्विस को कॉल करें जो रीयल-टाइम में वॉलेट और डेली समरी को सिंक करेगी
-    const { wallet, detectedBank } = await ParserService.processIncomingLog(userId, log);
+    // वॉलेट: वही इंजन जो खाता और डैशबोर्ड इस्तेमाल करते हैं (एक ही स्रोत)
+    const bankName = ParserService.extractBankName(title, rawBody);
+    const wallet = await updateWalletBalance(userId, {
+      bankName,
+      amount: Number(log.amount) || 0,
+      type: log.type,
+      bankBalance: null
+    });
 
-    // 🔌 SOCKET.IO EMIT: बिना यूआई रिफ्रेश किए फ्रंटएंड को अलर्ट भेजना
+    // 🔌 लाइव अपडेट: फ्रंटएंड का ui_notification_update शेप (walletSummary सहित)
     if (global.io) {
-      global.io.to(userId.toString()).emit('wallet-update', {
-        totalNetBalance: wallet.totalNetBalance,
-        banksBreakdown: wallet.banksBreakdown,
-        newTx: {
-          id: log._id,
-          bankName: detectedBank,
-          type: log.type,
-          amount: log.amount,
-          message: rawBody.split('\n')[0],
-          time: log.createdAt
+      global.io.to(userId.toString()).emit('ui_notification_update', {
+        logId: log._id,
+        title: log.title,
+        rawBody: log.rawBody,
+        amount: log.amount,
+        type: log.type,
+        timestamp: log.createdAt,
+        walletSummary: {
+          totalBalance: wallet ? wallet.totalBalance : 0,
+          youWillGet: wallet ? wallet.youWillGet : 0,
+          youWillGive: wallet ? wallet.youWillGive : 0,
+          banksBreakdown: wallet ? wallet.banks : []
         }
       });
     }

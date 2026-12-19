@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 
 const verifyToken = (req, res, next) => {
-	console.log("Hello console/.....", req.headers['authorization'])
+  // नोट: Authorization हेडर (JWT) को लॉग नहीं करना है
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
   if (!token) {
@@ -9,7 +9,8 @@ const verifyToken = (req, res, next) => {
   }
   jwt.verify(token, process.env.JWT_SECRET || 'bhaichara_secret_key', (err, decoded) => {
     if (err) {
-      return res.status(403).json({ message: "टोकन इनवैलिड या एक्सपायर हो चुका है!" }); // 👈 यही 403 आ रहा है
+      // 401 = सेशन खत्म (फ्रंटएंड लॉगआउट करेगा); 403 सिर्फ़ "अनुमति नहीं" (जैसे ग्रुप का सदस्य न होना) के लिए
+      return res.status(401).json({ message: "टोकन इनवैलिड या एक्सपायर हो चुका है!" });
     }
     req.user = decoded; 
     next();

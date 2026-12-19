@@ -481,6 +481,8 @@ const connectDB = require("./config/db");
 const cors = require("cors");
 const path = require('path');
 const http = require('http'); // ⚡ सॉकेट सर्वर के लिए http मॉड्यूल
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 
 dotenv.config();
 connectDB();
@@ -492,7 +494,7 @@ app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// ⚡ 1. CREATE HTTP SERVER AND INTEGRATE SOCKET.IO WITH CORS SETTINGS
+// ⚡ 1. HTTP SERVER + SOCKET.IO
 const server = http.createServer(app);
 const io = require('socket.io')(server, {
   cors: {
@@ -523,238 +525,143 @@ app.use('/api/khata', require('./routes/khata.routes'));
 app.use('/api/v1/wallet', require('./routes/wallet.routes'));
 app.use('/api/v1/transactions', require('./routes/tx.routes'));
 app.use('/api/v1/khata-chat', require('./routes/khataChat.routes'));
-
+app.use('/api/group-khata', require('./routes/group-khata.routes'));
 
 
 const IMAGES_FOLDER = "D:/Project New/APP_LOGIN_PAGE/ALL-IMAGE-PROJECT";
 app.use('/images', express.static(IMAGES_FOLDER));
 console.log("Images are being served from:", IMAGES_FOLDER);
 
-// 🌐 2. CORE SOCKET.IO IMPLEMENTATION (MULTIPLE USER FRIENDLY)
+// 🌐 2. SOCKET.IO
 const NotificationLog = require('./models/NotificationLog');
+const Trip = require('./models/Trip');
+const KhataGroup = require('./models/KhataGroup');
 const { parseNotificationText } = require('./utils/parser');
-const { updateWalletBalance } = require('./utils/balanceEngine'); // 🔥 टॉप पर इम्पोर्ट कर लिया
+const { updateWalletBalance } = require('./utils/balanceEngine');
 
-io.on("connection", (socket) => {
-  console.log(`🔌 New Raw Socket Client Connected: ${socket.id}`);
+global.io = io;
 
-  // 📥 फ्रंटएंड (Angular) या एंड्रॉइड जब पहली बार कनेक्ट हो तो रूम्स जॉइन कराएं
-  const initialUserId = socket.handshake.auth?.userId;
-  const initialTripId = socket.handshake.auth?.activeTripId;
+const JWT_SECRET = process.env.JWT_SECRET || 'bhaichara_secret_key';
+const isObjectIdString = (value) => typeof value === 'string' && mongoose.Types.ObjectId.isValid(value);
 
-  if (initialUserId) {
-    socket.join(initialUserId);
-    console.log(`👤 Room Activated on Connect: [${initialUserId}] (Socket ID: ${socket.id})`);
+// 🔐 सॉकेट ऑथेंटिकेशन:
+//  - फ्रंटएंड (Angular) JWT `token` भेजता है -> सर्वर उसे वेरिफाई करके userId तय करता है।
+//  - Android (legacy) केवल `userId` भेज सकता है -> उसे सिर्फ़ तभी स्वीकार करें जब टोकन न हो।
+io.use((socket, next) => {
+  const auth = socket.handshake.auth || {};
 
-    if (initialTripId && initialTripId.trim() !== "") {
-      socket.join(initialTripId);
-      console.log(`✈️ Trip Room Attached on Connect: [${initialTripId}]`);
+  if (auth.token) {
+    try {
+      const decoded = jwt.verify(auth.token, JWT_SECRET);
+      const verifiedUserId = String(decoded._id || decoded.id || '');
+      if (!isObjectIdString(verifiedUserId)) {
+        return next(new Error('INVALID_TOKEN_PAYLOAD'));
+      }
+      socket.data.userId = verifiedUserId;
+      socket.data.authSource = 'token';
+      return next();
+    } catch (err) {
+      return next(new Error('INVALID_TOKEN'));
     }
   }
 
-  // 🔄 फ्रंटएंड (Angular) से डायनेमिकली ट्रिप रूम स्विच करने का हैंडलर
-  // जब कोई भी यूजर अपनी स्क्रीन पर ट्रिप बदलेगा, यह उसे सही ग्रुप रूम में डाल देगा
-  socket.on("join_trip_room", ({ tripId, userId }) => {
-    if (userId) {
-      socket.join(userId);
-    }
-    if (tripId && tripId.trim() !== "") {
-      socket.join(tripId);
-      console.log(`🔄 [ROOM_SWITCH] User [${userId || 'Unknown'}] shifted to Trip Room: ${tripId}`);
+  if (typeof auth.userId === 'string' && isObjectIdString(auth.userId.trim())) {
+    socket.data.userId = auth.userId.trim();
+    socket.data.authSource = 'legacy';
+    return next();
+  }
+
+  return next(new Error('AUTH_REQUIRED'));
+});
+
+// यूज़र उस ट्रिप का सदस्य है या नहीं (रूम जॉइन करने से पहले जाँच)
+async function userIsTripMember(userId, tripId) {
+  if (!isObjectIdString(tripId) || !isObjectIdString(userId)) return false;
+  return !!(await Trip.exists({ _id: tripId, members: userId }));
+}
+
+// यूज़र उस ग्रुप का सदस्य है या नहीं (सक्रिय ग्रुप)
+async function userIsGroupMember(userId, groupId) {
+  if (!isObjectIdString(groupId) || !isObjectIdString(userId)) return false;
+  return !!(await KhataGroup.exists({ _id: groupId, isActive: true, 'members.userId': userId }));
+}
+
+io.on("connection", async (socket) => {
+  const userId = socket.data.userId;
+  console.log(`🔌 Socket connected: ${socket.id} user=${userId} auth=${socket.data.authSource}`);
+
+  // 🔒 पर्सनल रूम: हमेशा सर्वर-वेरिफाइड userId से
+  socket.join(userId);
+
+  // ✈️ एक्टिव ट्रिप रूम: सिर्फ़ तभी जब यूज़र उसका सदस्य हो
+  const requestedTripId = socket.handshake.auth?.activeTripId;
+  if (requestedTripId && await userIsTripMember(userId, requestedTripId)) {
+    socket.data.activeTripId = String(requestedTripId);
+    socket.join(socket.data.activeTripId);
+  }
+
+  // 🔄 ट्रिप स्विच (सदस्यता जाँच के साथ)
+  socket.on("join_trip_room", async (payload) => {
+    const tripId = payload?.tripId;
+    if (await userIsTripMember(userId, tripId)) {
+      socket.data.activeTripId = String(tripId);
+      socket.join(String(tripId));
+    } else {
+      console.warn(`⛔ join_trip_room denied for user=${userId} trip=${tripId}`);
     }
   });
 
-  // 📥 एंड्रॉइड ऐप से आने वाला लाइव नोटिफिकेशन लिस्नर (पूर्णतः डायनेमिक)
-  // socket.on("live_notification_trigger", async (data) => {
-  //   try {
-  //     // ⚡ क्रिटिकल चेंज: हैंडशेक के भरोसे न रहकर सीधे एंड्रॉइड के लाइव पेलोड से आईडी निकालें
-  //     const targetUserId = data.userId || socket.handshake.auth?.userId;
-  //     const targetTripId = data.activeTripId || socket.handshake.auth?.activeTripId;
+  // 👥 ग्रुप रूम (सदस्यता जाँच के साथ)
+  socket.on('join-group-room', async (groupId) => {
+    if (await userIsGroupMember(userId, groupId)) {
+      socket.join(String(groupId));
+    } else {
+      console.warn(`⛔ join-group-room denied for user=${userId} group=${groupId}`);
+    }
+  });
 
-  //     if (!targetUserId) {
-  //       console.error("❌ Interception Aborted: Unidentified User! No userId found in payload or handshake.");
-  //       return;
-  //     }
+  socket.on('leave-group-room', (groupId) => {
+    if (isObjectIdString(groupId)) socket.leave(String(groupId));
+  });
 
-  //     console.log(`📥 [LIVE_PAYMENT] Captured for Dynamic User [${targetUserId}] | App: ${data.appPackage}`);
-  //     console.log(`📄 [RAW_TEXT]: ${data.body || data.rawBody}`);
-
-
-  //     // -------------------------------------------------
-  //     // const messageBody = data.body || data.rawBody || "";
-  //     // const parsedInfo = parseNotificationText(messageBody);
-
-  //     // // डेबिट या क्रेडिट पहचानने का लॉजिक
-  //     // const isDebit = messageBody.toLowerCase().includes('sent') || 
-  //     //                 messageBody.toLowerCase().includes('debited') || 
-  //     //                 messageBody.toLowerCase().includes('paid');
-
-
-  //     // const newLog = new NotificationLog({
-  //     //   userId: targetUserId,
-  //     //   activeTripId: (targetTripId && targetTripId.trim() !== "") ? targetTripId : null,
-  //     //   appPackage: data.appPackage,
-  //     //   title: data.title,
-  //     //   rawBody: messageBody,
-  //     //   amount: parsedInfo.amount,
-  //     //   merchant: parsedInfo.merchant,
-  //     //   senderName: parsedInfo.senderName,     // 🔥 पार्सर से आया नाम यहाँ स्टोर होगा
-  //     //   receiverName: parsedInfo.receiverName, // 🔥 पार्सर से आया नाम यहाँ स्टोर होगा
-  //     //   type: isDebit ? 'debit' : 'credit',
-  //     //   isGroupExpense: !!(targetTripId && targetTripId.trim() !== ""),
-  //     //   timestamp: data.timestamp || Date.now()
-  //     // });
-
-
-
-  //     // const savedLog = await newLog.save();
-  //     // console.log(`💾 [MONGO_SUCCESS] Log saved with ID: ${savedLog._id} for User: ${targetUserId}`);
-
-  //     // // 🔥 प्रो-आर्किटेक्चर मैजिक: बैकग्राउंड वॉलेट को उसी विशिष्ट यूजर आईडी के लिए अपडेट करें!
-  //     // await updateWalletBalance(targetUserId);
-  //     // console.log(`📊 [ENGINE_SYNC] Wallet updated dynamically for User: ${targetUserId}`);
-
-  //     // // फ्रंटएंड के लिए परफेक्ट रिस्पॉन्स पेलोड
-  //     // const uiPayload = {
-  //     //   logId: savedLog._id,
-  //     //   appPackage: savedLog.appPackage,
-  //     //   title: savedLog.title,
-  //     //   rawBody: savedLog.rawBody,
-  //     //   amount: savedLog.amount,
-  //     //   merchant: savedLog.merchant,
-  //     //   timestamp: savedLog.timestamp,
-  //     //   senderName: savedLog.senderName,     // 🔥 एंगुलर लिस्ट में दिखाने के लिए
-  //     //   receiverName: savedLog.receiverName, // 🔥 एंगुलर लिस्ट में दिखाने के लिए
-  //     //   type: savedLog.type,
-  //     //   isGroupExpense: savedLog.isGroupExpense,
-  //     //   userId: targetUserId // फ्रंटएंड को बताएं कि यह किसका ट्रांजैक्शन है
-  //     // };
-
-
-  //     // // 📢 लाइव ब्रॉडकास्ट डेसिशन (मल्टी-यूज़र सेफ)
-  //     // if (targetTripId && targetTripId.trim() !== "") {
-  //     //   // पूरे ग्रुप/ट्रिप के दोस्तों की स्क्रीन पर लाइव सिंक करें
-  //     //   io.to(targetTripId).emit("ui_notification_update", uiPayload);
-  //     //   console.log(`📢 [GROUP_BROADCAST] Broadcasted to Trip Room: [${targetTripId}]`);
-  //     // } else {
-  //     //   // सिर्फ उस विशिष्ट सिंगल यूज़र की वेब स्क्रीन पर सेंड करें
-  //     //   io.to(targetUserId).emit("ui_notification_update", uiPayload);
-  //     //   console.log(`🔒 [PRIVATE_EMIT] Sent exclusively to User Room: [${targetUserId}]`);
-  //     // }
-
-
-  //     // सॉकेट इवेंट के अंदर का हिस्सा...
-  //     const messageBody = data.body || data.rawBody || "";
-  //     const parsedInfo = parseNotificationText(messageBody);
-
-  //     // डेबिट/क्रेडिट डिसीजन
-  //     const isDebit = messageBody.toLowerCase().includes('sent') ||
-  //       messageBody.toLowerCase().includes('debited') ||
-  //       messageBody.toLowerCase().includes('paid');
-
-  //     // मोंगूज़ में लॉग सेव करें
-  //     const newLog = new NotificationLog({
-  //       userId: targetUserId,
-  //       activeTripId: (targetTripId && targetTripId.trim() !== "") ? targetTripId : null,
-  //       appPackage: data.appPackage,
-  //       title: data.title || parsedInfo.bankName, // फॉलबैक बैंक नेम
-  //       rawBody: messageBody,
-  //       amount: parsedInfo.amount,
-  //       merchant: parsedInfo.merchant,
-  //       senderName: parsedInfo.senderName,
-  //       receiverName: parsedInfo.receiverName,
-  //       type: isDebit ? 'debit' : 'credit',
-  //       isGroupExpense: !!(targetTripId && targetTripId.trim() !== ""),
-  //       timestamp: data.timestamp || Date.now()
-  //     });
-
-  //     const savedLog = await newLog.save();
-
-  //     // 🔥 पासिंग मैजिक: वॉलेट बैलेंस अपडेट करते समय पार्स इन्फो को भी साथ भेजें
-  //     // इससे अगर 'Total Bal' मैसेज में आया है, तो वह सीधे वॉलेट में सेट हो जाएगा!
-  //     const updatedWalletPayload = await updateWalletBalance(targetUserId, {
-  //       ...parsedInfo,
-  //       type: isDebit ? 'debit' : 'credit'
-  //     });
-
-  //     // फ्रंटएंड पेलोड तैयार करें
-  //     const uiPayload = {
-  //       logId: savedLog._id,
-  //       appPackage: savedLog.appPackage,
-  //       title: savedLog.title,
-  //       rawBody: savedLog.rawBody,
-  //       amount: savedLog.amount,
-  //       merchant: savedLog.merchant,
-  //       timestamp: savedLog.timestamp,
-  //       senderName: savedLog.senderName,
-  //       receiverName: savedLog.receiverName,
-  //       type: savedLog.type,
-  //       walletSummary: {
-  //         totalBalance: updatedWalletPayload.totalBalance,
-  //         banksBreakdown: updatedWalletPayload.banks
-  //       }
-  //     };
-
-  //     // ब्रॉडकास्ट लॉजिक
-  //     if (targetTripId && targetTripId.trim() !== "") {
-  //       io.to(targetTripId).emit("ui_notification_update", uiPayload);
-  //     } else {
-  //       io.to(targetUserId).emit("ui_notification_update", uiPayload);
-  //     }
-
-  //     // ---------------------------
-
-  //   } catch (err) {
-  //     console.error("❌ [CRITICAL_INTERCEPT_ERROR]:", err.message);
-  //   }
-  // });
-
-
+  // 📥 एंड्रॉइड ऐप से आने वाला लाइव नोटिफिकेशन
   socket.on("live_notification_trigger", async (data) => {
     try {
-      const targetUserId = data.userId || socket.handshake.auth?.userId;
-      const targetTripId = data.activeTripId || socket.handshake.auth?.activeTripId;
+      const body = data?.body || data?.rawBody || "";
+      const targetTripId = socket.data.activeTripId || null;
 
-      if (!targetUserId) {
-        console.error("❌ Interception Aborted: No userId found.");
-        return;
-      }
+      // 🧠 पार्सर: अमाउंट, मर्चेंट, बैंक नेम
+      const parsedInfo = parseNotificationText(body);
 
-      const messageBody = data.body || data.rawBody || "";
+      const lower = body.toLowerCase();
+      const isDebit = lower.includes('sent') || lower.includes('debited') || lower.includes('paid');
 
-      // 🧠 पार्सर को कॉल करें (अमाउंट, मर्चेंट, बैंक नेम, लाइव बैलेंस प्राप्त करें)
-      const parsedInfo = parseNotificationText(messageBody);
-
-      const isDebit = messageBody.toLowerCase().includes('sent') ||
-        messageBody.toLowerCase().includes('debited') ||
-        messageBody.toLowerCase().includes('paid');
-
-      // 💾 1. मोंगोडीबी में लॉग को सेव करें
+      // 💾 1. लॉग सेव करें
       const newLog = new NotificationLog({
-        userId: targetUserId,
-        activeTripId: (targetTripId && targetTripId.trim() !== "") ? targetTripId : null,
+        userId: userId,
+        activeTripId: targetTripId,
         appPackage: data.appPackage,
         title: data.title || parsedInfo.bankName,
-        rawBody: messageBody,
+        rawBody: body,
         amount: parsedInfo.amount,
         merchant: parsedInfo.merchant,
         senderName: parsedInfo.senderName,
         receiverName: parsedInfo.receiverName,
         type: isDebit ? 'debit' : 'credit',
-        isGroupExpense: !!(targetTripId && targetTripId.trim() !== ""),
+        isGroupExpense: !!targetTripId,
         timestamp: data.timestamp || Date.now()
       });
 
       const savedLog = await newLog.save();
       console.log(`💾 [MONGO_SUCCESS] Log saved. Bank identified: ${parsedInfo.bankName}`);
 
-      // 📊 2. लाइव सेपरेट वॉलेट को सिंक करें (पार्स किया हुआ डेटा पास कर रहे हैं)
-      const updatedWallet = await updateWalletBalance(targetUserId, {
+      // 📊 2. वॉलेट सिंक
+      const updatedWallet = await updateWalletBalance(userId, {
         ...parsedInfo,
         type: isDebit ? 'debit' : 'credit'
       });
 
-      // 📢 3. फ्रंटएंड (Angular) के लिए सॉलिड लाइव पेलोड
+      // 📢 3. लाइव पेलोड
       const uiPayload = {
         logId: savedLog._id,
         appPackage: savedLog.appPackage,
@@ -775,19 +682,19 @@ io.on("connection", (socket) => {
         }
       };
 
-      // ब्रॉडकास्ट डेसिशन
-      if (targetTripId && targetTripId.trim() !== "") {
+      // ब्रॉडकास्ट
+      if (targetTripId) {
         io.to(targetTripId).emit("ui_notification_update", uiPayload);
       } else {
-        io.to(targetUserId).emit("ui_notification_update", uiPayload);
+        io.to(userId).emit("ui_notification_update", uiPayload);
       }
-
     } catch (err) {
       console.error("❌ [CRITICAL_INTERCEPT_ERROR]:", err.message);
     }
   });
-  socket.on("disconnect", () => {
-    console.log(`🔌 Socket Connection Closed for Client: ${socket.id}`);
+
+  socket.on("disconnect", (reason) => {
+    console.log(`🔌 Socket disconnected: ${socket.id} user=${userId} reason=${reason}`);
   });
 });
 

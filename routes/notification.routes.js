@@ -11,19 +11,24 @@ const mongoose = require('mongoose');
 
 // @route   PATCH /api/notifications/tag/:id
 // @desc    Update transaction tag type (clean / will-get / will-give)
-router.patch('/tag/:id', async (req, res) => {
+router.patch('/tag/:id', verifyToken, async (req, res) => {
   try {
     const { status } = req.body; // status can be: 'clean', 'will-get', 'will-give'
-    
+
     if (!['clean', 'will-get', 'will-give'].includes(status)) {
       return res.status(400).json({ success: false, message: "Invalid status tag" });
     }
 
-    const updatedLog = await NotificationLog.findByIdAndUpdate(
-      req.params.id,
+    // सिर्फ़ उसी यूज़र का रिकॉर्ड बदले जिसका वह है (IDOR से बचाव)
+    const updatedLog = await NotificationLog.findOneAndUpdate(
+      { _id: req.params.id, userId: String(req.user._id) },
       { isTagged: status },
       { new: true }
     );
+    if (updatedLog) {
+      const { updateWalletBalance } = require('../utils/balanceEngine');
+      await updateWalletBalance(req.user._id);
+    }
 
     if (!updatedLog) {
       return res.status(404).json({ success: false, message: "Log record not found" });
